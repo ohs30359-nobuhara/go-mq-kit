@@ -2,17 +2,18 @@ package queue
 
 import "context"
 
-// MessageHandler 独自のメッセージハンドラを定義するための型
-type MessageHandler func(ctx context.Context) error
-
-// BrolerProducer 送信処理専用のインターフェイス
-type BrolerProducer interface {
-	Publish(ctx context.Context, msg []byte) error
-	Close() error
+// Publisher アプリケーション層が業務トランザクション内でイベントを発行するための公開インターフェース。
+type Publisher interface {
+	Publish(ctx context.Context, tx DBTX, in PublishInput) (string, error)
 }
 
-type BrokerConsumer interface {
-	Subscribe(ctx context.Context, topic, subscription string, handler MessageHandler) error
-	SendToDLQ(ctx context.Context, msg Message, reason error) error
-	Close() error
+// Consumer アプリケーション層がイベント購読ハンドラーを登録するための公開インターフェース。
+type Consumer interface {
+	Subscribe(ctx context.Context, topic string, subscription string, handler MessageHandler) error
 }
+
+// コンパイル時に具象実装が公開インターフェースを満たしているか検証する。
+var (
+	_ Publisher = (*OutboxPublisher)(nil)
+	_ Consumer  = (*Subscriber)(nil)
+)

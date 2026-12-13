@@ -65,8 +65,8 @@ type Message struct {
 	CreatedAt    time.Time         // イベント発生時刻（UTC）
 }
 
-// OutboxMessage  MySQL (mq_messages) の永続化レコード（リレー制御用メタデータを含む）
-type OutboxMessage struct {
+// MQMessage MySQL (mq_messages) の永続化レコード（リレー制御用メタデータを含む）
+type MQMessage struct {
 	Message
 
 	Status Status // 現在のライフサイクル状態（PENDING / PROCESSING / PUBLISHED / DEAD）

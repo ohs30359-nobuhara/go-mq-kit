@@ -22,12 +22,19 @@ type PublishInput struct {
 
 // OutboxPublisher 業務トランザクション内で Outbox テーブルへイベントを書き込む送信クライアント。
 type OutboxPublisher struct {
-	store MessageStore
+	store   MessageStore
+	metrics Metrics
 }
 
 // NewOutboxPublisher OutboxPublisher インスタンスを生成する。
-func NewOutboxPublisher(store MessageStore) *OutboxPublisher {
-	return &OutboxPublisher{store: store}
+func NewOutboxPublisher(store MessageStore, metrics Metrics) *OutboxPublisher {
+	if metrics == nil {
+		metrics = noopMetrics{}
+	}
+	return &OutboxPublisher{
+		store:   store,
+		metrics: metrics,
+	}
 }
 
 // Publish 業務トランザクション tx 内でメッセージを検証・シリアライズし、PENDING 状態で永続化する。
@@ -76,6 +83,7 @@ func (p *OutboxPublisher) Publish(ctx context.Context, tx DBTX, in PublishInput)
 	if err := p.store.EnqueueMQMessage(ctx, tx, msg); err != nil {
 		return "", fmt.Errorf("queue: enqueue message: %w", err)
 	}
+	p.metrics.RecordEnqueued(in.Topic)
 	return msgID, nil
 }
 

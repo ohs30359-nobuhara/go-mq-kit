@@ -35,6 +35,7 @@ type RelayConfig struct {
 	BaseBackoff      time.Duration // 指数バックオフの基準待機時間
 	MaxBackoff       time.Duration // 指数バックオフの上限待機時間
 	Logger           *slog.Logger  // 構造化ロガー（nil の場合は slog.Default() を使用）
+	Metrics          Metrics       // メトリクス計測実装（nil の場合は計測を無効化）
 }
 
 // withDefaults 未設定（ゼロ値）のフィールドに安全なデフォルト値を補完する。
@@ -65,6 +66,9 @@ func (c RelayConfig) withDefaults() RelayConfig {
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
+	}
+	if c.Metrics == nil {
+		c.Metrics = noopMetrics{}
 	}
 	return c
 }
@@ -132,7 +136,6 @@ func (r *Relay) runPollLoop(ctx context.Context) {
 		}
 
 		processed := r.processBatch(ctx)
-		// バッチ上限まで取得できた場合はキューに後続が滞留しているため、タイマーを待たず即時次バッチへ進む。
 		if processed >= r.cfg.BatchSize {
 			continue
 		}
@@ -167,6 +170,7 @@ func (r *Relay) runRecoveryLoop(ctx context.Context) {
 				continue
 			}
 			if recovered > 0 {
+				r.cfg.Metrics.RecordRecovered(recovered)
 				r.cfg.Logger.WarnContext(ctx, "recovered expired mq messages",
 					slog.String("worker_id", r.workerID),
 					slog.Int64("count", recovered),
@@ -179,6 +183,7 @@ func (r *Relay) runRecoveryLoop(ctx context.Context) {
 // processBatch 1バッチ分の処理権を獲得し、各メッセージをブローカーへ送信して状態を確定させる。
 func (r *Relay) processBatch(ctx context.Context) int {
 	claimID := uuid.NewV7().String()
+
 	msgs, err := r.store.AcquireMQMessages(ctx, claimID, r.cfg.LeaseDuration, r.cfg.BatchSize)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -204,13 +209,16 @@ func (r *Relay) processBatch(ctx context.Context) int {
 func (r *Relay) dispatchOne(ctx context.Context, claimID string, msg *MQMessage) {
 	pubErr := r.producer.Publish(ctx, msg.Message)
 	if pubErr == nil {
-		if err := r.store.CompleteMQMessage(ctx, msg.ID, claimID, time.Now().UTC()); err != nil {
+		now := time.Now().UTC()
+		if err := r.store.CompleteMQMessage(ctx, msg.ID, claimID, now); err != nil {
 			r.cfg.Logger.ErrorContext(ctx, "failed to complete mq message",
 				slog.String("message_id", msg.ID),
 				slog.String("claim_id", claimID),
 				slog.Any("error", err),
 			)
+			return
 		}
+		r.cfg.Metrics.RecordRelayed(msg.Topic, now.Sub(msg.CreatedAt))
 		return
 	}
 
@@ -229,7 +237,9 @@ func (r *Relay) dispatchOne(ctx context.Context, claimID string, msg *MQMessage)
 				slog.String("message_id", msg.ID),
 				slog.Any("error", err),
 			)
+			return
 		}
+		r.cfg.Metrics.RecordRelayFailed(msg.Topic, true)
 		return
 	}
 
@@ -249,7 +259,9 @@ func (r *Relay) dispatchOne(ctx context.Context, claimID string, msg *MQMessage)
 			slog.String("message_id", msg.ID),
 			slog.Any("error", err),
 		)
+		return
 	}
+	r.cfg.Metrics.RecordRelayFailed(msg.Topic, false)
 }
 
 // calculateBackoff 試行回数に基づく指数バックオフに ±20% のジッターを加えた待機時間を算出する。
@@ -263,7 +275,6 @@ func calculateBackoff(attempt uint32, base time.Duration, max time.Duration) tim
 		raw = float64(max)
 	}
 
-	// Thundering Herd 防止のため ±20% のランダムジッターを適用する。
 	jitterFactor := 1.0 + (cryptoRandFloat64()*0.4 - 0.2)
 	d := time.Duration(raw * jitterFactor)
 	if d > max {

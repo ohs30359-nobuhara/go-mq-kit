@@ -4,6 +4,7 @@ go 1.27.3
 
 require (
 	github.com/apache/pulsar-client-go v0.21.0
+	github.com/google/uuid v1.6.0
 	github.com/jmoiron/sqlx v1.4.0
 )
 

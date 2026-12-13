@@ -22,6 +22,7 @@ type SubscriberConfig struct {
 	BaseBackoff  time.Duration // 指数バックオフの基準待機時間
 	MaxBackoff   time.Duration // 指数バックオフの上限待機時間
 	Logger       *slog.Logger  // 構造化ロガー（nil の場合は slog.Default() を使用）
+	Metrics      Metrics       // メトリクス計測実装（nil の場合は計測を無効化）
 }
 
 // withDefaults 未設定フィールドにデフォルト値を補完する。
@@ -40,6 +41,9 @@ func (c SubscriberConfig) withDefaults() SubscriberConfig {
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
+	}
+	if c.Metrics == nil {
+		c.Metrics = noopMetrics{}
 	}
 	return c
 }
@@ -73,12 +77,12 @@ func (s *Subscriber) Subscribe(ctx context.Context, topic string, subscription s
 		slog.Uint64("max_retries", uint64(s.cfg.MaxRetries)),
 	)
 
-	wrapped := s.wrapWithRetryAndDLQ(handler)
+	wrapped := s.wrapWithRetryAndDLQ(subscription, handler)
 	return s.consumer.Subscribe(ctx, topic, subscription, wrapped)
 }
 
-// wrapWithRetryAndDLQ 業務ハンドラーに指数バックオフリトライと DLQ 隔離処理を付与する。
-func (s *Subscriber) wrapWithRetryAndDLQ(handler MessageHandler) MessageHandler {
+// wrapWithRetryAndDLQ 業務ハンドラーに指数バックオフリトライ、メトリクス計測、DLQ 隔離処理を付与する。
+func (s *Subscriber) wrapWithRetryAndDLQ(subscription string, handler MessageHandler) MessageHandler {
 	return func(ctx context.Context, msg Message) error {
 		var lastErr error
 		totalAttempts := s.cfg.MaxRetries + 1
@@ -88,12 +92,13 @@ func (s *Subscriber) wrapWithRetryAndDLQ(handler MessageHandler) MessageHandler 
 				return err
 			}
 
+			start := time.Now()
 			lastErr = handler(ctx, msg)
+			s.cfg.Metrics.RecordConsumed(msg.Topic, subscription, time.Since(start), lastErr)
 			if lastErr == nil {
 				return nil
 			}
 
-			// 最終試行に到達した場合はループを抜けて DLQ へ送る。
 			if attempt == totalAttempts {
 				break
 			}
@@ -102,6 +107,7 @@ func (s *Subscriber) wrapWithRetryAndDLQ(handler MessageHandler) MessageHandler 
 			s.cfg.Logger.WarnContext(ctx, "message handler failed, retrying",
 				slog.String("message_id", msg.ID),
 				slog.String("topic", msg.Topic),
+				slog.String("subscription", subscription),
 				slog.Uint64("attempt", uint64(attempt)),
 				slog.Uint64("max_attempts", uint64(totalAttempts)),
 				slog.Duration("backoff", backoff),
@@ -116,16 +122,16 @@ func (s *Subscriber) wrapWithRetryAndDLQ(handler MessageHandler) MessageHandler 
 		s.cfg.Logger.ErrorContext(ctx, "message handler exhausted retries, sending to DLQ",
 			slog.String("message_id", msg.ID),
 			slog.String("topic", msg.Topic),
+			slog.String("subscription", subscription),
 			slog.Uint64("attempts", uint64(totalAttempts)),
 			slog.Any("error", lastErr),
 		)
 
 		if dlqErr := s.consumer.SendToDLQ(ctx, msg, lastErr); dlqErr != nil {
-			// DLQ 退避自体に失敗した場合は Nack させてメッセージ消失を防ぐ。
 			return fmt.Errorf("queue: send to dlq failed (original error: %v): %w", lastErr, dlqErr)
 		}
+		s.cfg.Metrics.RecordSentToDLQ(msg.Topic, subscription)
 
-		// DLQ への退避が成功したため、元トピック側では Ack 完了とする。
 		return nil
 	}
 }

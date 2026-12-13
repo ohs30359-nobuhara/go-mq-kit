@@ -48,3 +48,19 @@ type BrokerConsumer interface {
 	SendToDLQ(ctx context.Context, msg Message, reason error) error
 	Close() error
 }
+
+// RedriveFilter DEAD 状態から再送対象へ戻すレコードの抽出条件。
+type RedriveFilter struct {
+	IDs   []string // 特定のメッセージ ID 群のみ対象とする場合に指定（任意）
+	Topic string   // 特定のトピックのみ対象とする場合に指定（任意）
+	Limit int      // 一度にリドライブする上限件数（0 以下の場合はデフォルト値を使用）
+}
+
+// MaintenanceStore 運用保守（リドライブおよびパージ）のための永続化操作インターフェース。
+type MaintenanceStore interface {
+	// RedriveDeadMQMessages DEAD 状態のレコードを PENDING へ戻し、リトライカウンタをリセットする。
+	RedriveDeadMQMessages(ctx context.Context, filter RedriveFilter) (int64, error)
+
+	// PurgePublishedMQMessages 指定日時より前に送信完了（PUBLISHED）となったレコードを上限件数まで削除する。
+	PurgePublishedMQMessages(ctx context.Context, publishedBefore time.Time, limit int) (int64, error)
+}

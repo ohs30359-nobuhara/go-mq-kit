@@ -127,3 +127,49 @@ stateDiagram-v2
 * `internal/queue`（コア層）は **Go 標準ライブラリのみ** に依存し、`mysql`、`pulsar`、`prometheus` のパッケージを一切 import しません。
 * `internal/mysql`、`internal/pulsar`、`internal/metrics`（インフラ層）が `internal/queue` のインターフェース（`MessageStore`、`BrokerProducer`、`BrokerConsumer`、`Metrics`）を実装します。
 * これにより、DB やブローカーを起動しない高速なユニットテストが可能であり、将来的なミドルウェア移行時もビジネスロジック側への影響をゼロに抑えられます。
+
+# 6. Consumer側の冪等性と責務分離
+
+本基盤は **At-Least-Once（最低1回）配信** を保証します。  
+そのため、以下のようなケースにおいては同一メッセージ（`Message.ID`）が Consumer へ複数回配信される可能性があります。
+
+- Relay が Pulsar へ `Publish` 成功した直後にクラッシュし、リース期限切れ後に同一メッセージが再送された場合
+- Consumer が業務処理または DB コミットを完了したあと、`Ack` 送信失敗やタイムアウトにより再配信された場合
+- 障害復旧時のバッチ再投入・リドライブ（`RedriveDead` や DLQ 再投入）を実行した場合
+- ブローカー側の一時的なネットワーク瞬断やコンシューマー再起動により、未確定オフセット／未 Ack 分が再送された場合
+
+### 責務の境界
+
+| 層 | 責務範囲 | やらないこと（非責務） |
+| :--- | :--- | :--- |
+| **本基盤（Outbox / Pulsar アダプタ）** | `Message.ID` の付与、送信優先（欠損防止）の At-Least-Once 配信、リース回収、DLQ 退避、オプショナルな Inbox ヘルパー（`queue/inbox.go`）提供 | Consumer 側の業務重複排除の強制、外部副作用（メール・決済・通知等）の冪等化 |
+| **Consumer（利用側サービス）** | 業務トランザクションと整合した重複排除、外部 API 呼び出し時の冪等キー管理、DLQ 再投入時の再処理可否判断、`inbox_messages` の保持期間・パージ運用 | 基盤側のリース管理や `mq_messages` の直接操作 |
+
+### 推奨される冪等性担保パターン
+
+対象イベントの性質に合わせて、どちらか（または併用）を選択してください。
+
+- **自然冪等性・ユニーク制約の活用**
+  - 業務テーブル自体にユニーク制約（例: 注文ID・イベントID）を設けるか、状態遷移条件（例: `WHERE status = 'PENDING'`）付きで更新する。
+  - 外部副作用が伴わない更新や、既存ドメインキーで一意性を表現できる場合に適している。
+- **Transactional Inbox パターン**
+  - 自然冪等性の担保が難しい場合や、複数テーブル更新をまとめてガードしたい場合は、業務 DB の更新と「処理済み `Message.ID` の記録（`inbox_messages`）」を **同一トランザクション内** で実行する。
+  - 重複検知キーは `(subscription, message_id)` とし、実装側は新規記録成功時に処理を続行、既存行ヒット時は `queue.ErrDuplicateMessage` を返す。`InboxProcessor` 側ではこれを正常終了として扱い、ブローカーへ `Ack` を返す。
+  - MySQL を利用する Consumer 向けに、本リポジトリのオプショナルなヘルパー（`queue/inbox.go` および `InboxStore` 実装例）を用意している。
+
+### `queue/inbox.go` の適用範囲と注意点
+
+- **解決できること:** 同一メッセージの再配信による業務 DB への二重反映・二重起票を防ぐ。
+- **外部副作用の注意:** DB トランザクションの外で行われる外部 API 呼び出し、メール送信、課金・通知などはロールバックされない。これらを伴う場合は、送信済みフラグや外部側の `Idempotency-Key` を別途設計し、TX コミット後に実行するか Outbox 経由で再送制御する。
+- **保持期間とパージ:** `inbox_messages` をパージしたあとに古いメッセージが再投入（DLQ 再投入や手動リドライブ）されると重複検知できない。リドライブ猶予や再送ウィンドウ以上の保持期間を設定すること。
+
+### 参考 DDL（MySQL）
+
+```sql
+CREATE TABLE inbox_messages (
+    subscription VARCHAR(191) NOT NULL COMMENT 'コンシューマー購読識別子',
+    message_id   VARCHAR(191) NOT NULL COMMENT 'メッセージ一意識別子',
+    processed_at DATETIME(6)  NOT NULL COMMENT '処理記録時刻 (UTC)',
+    PRIMARY KEY (subscription, message_id),
+    KEY idx_inbox_processed_at (processed_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
